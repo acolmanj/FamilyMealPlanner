@@ -89,6 +89,15 @@ export function splitIngredients(text: string | null | undefined): string[] {
     .filter(Boolean);
 }
 
+// Lines typed or pasted into the ingredients box: list bullets and numbers copied from a
+// recipe page ("• 2 cebollas", "- sal") are dropped (numbers are kept: "2. huevos" may be a quantity), and so are empty lines and
+// a lone "Ingredientes" heading.
+export function cleanIngredientLines(lines: string[]): string[] {
+  return lines
+    .map((s) => s.replace(/^\s*[•·*◦▪–-]+\s*/, "").trim())
+    .filter((s) => s && !/^(ingredientes|ingredients)\s*:?$/i.test(s));
+}
+
 // True when the page publishes a schema.org Recipe (not just a title and a photo).
 export function hasRecipeSchema(html: string): boolean {
   for (const m of html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
