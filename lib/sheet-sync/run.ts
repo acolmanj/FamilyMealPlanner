@@ -11,7 +11,7 @@ import { inWindow, parseMenu, syncWindow } from "./parse";
 
 // The family's "Weekly Menu" Google Sheet. Only its "Menu" tab is read ("Ideas" is not).
 export const DEFAULT_FILE_ID = "1ID3hf0eSLux3TiLlOUTdVNREMbuQWfdTP3yBYXGEWvU";
-export const MENU_RANGE = "Menu!A1:H";
+export const MENU_RANGE = "Menu!A1:I";
 // The only household this sync may write to (the family's, from the seed).
 export const SHEET_HOUSEHOLD_ID = "00000000-0000-4000-8000-000000000001";
 
