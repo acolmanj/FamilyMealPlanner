@@ -3,12 +3,12 @@
 import { revalidatePath } from "next/cache";
 import { getHousehold } from "@/lib/household";
 import { getMessages } from "@/lib/i18n/server";
-import { fetchRecipe } from "@/lib/recipes/fetch";
+import { fetchRecipe, type FetchResult } from "@/lib/recipes/fetch";
 import { isSobras, isTakeaway } from "@/lib/planner/not-a-meal";
 import { DAYS, cellDate, type Day } from "@/lib/planner/rules";
 import { isSlotPref, type SlotPref } from "@/lib/planner/slot-pref";
 import { dublinToday, mondayOf } from "@/lib/planner/week";
-import type { ParsedRecipe } from "@/lib/recipes/parse";
+import { cleanIngredientLines } from "@/lib/recipes/parse";
 
 // The meal library: edit a meal's names, group and ingredients, or add a new one.
 
@@ -58,7 +58,7 @@ function fields(e: MealEdit, t: Awaited<ReturnType<typeof context>>["t"]): { err
   if (isSobras(name_en) || isSobras(name_es)) return { error: t.actions.sobras };
   if (isTakeaway(name_en) || isTakeaway(name_es)) return { error: t.actions.takeaway };
   if (!PROTEINS.includes(e.protein)) return { error: t.actions.pickProtein };
-  const lines = e.ingredients.map(clean).filter(Boolean).slice(0, 60);
+  const lines = cleanIngredientLines(e.ingredients).map(clean).slice(0, 60);
   return {
     values: {
       name_en: name_en || null,
@@ -169,12 +169,16 @@ export async function createMeal(meal: NewMeal): Promise<Result> {
   const f = fields(meal, t);
   if ("error" in f) return { ok: false, error: f.error };
   const name = (f.values.name_en ?? f.values.name_es)!;
-  const { data: existing } = await supabase
-    .from("meals")
-    .select("id, retired")
-    .eq("household_id", householdId)
-    .ilike("name_group", name.replace(/[%_\\]/g, "\\$&"))
-    .maybeSingle();
+  // Check both names: an El País idea added by Plan week is filed under its Spanish name,
+  // while a link added here may also carry an English one.
+  let existing: { id: string; retired: boolean } | null = null;
+  for (const n of [...new Set([f.values.name_en, f.values.name_es].filter((x): x is string => Boolean(x)))]) {
+    const pattern = n.replace(/[%_\\]/g, "\\$&");
+    for (const col of ["name_group", "name_es"] as const) {
+      const { data } = await supabase.from("meals").select("id, retired").eq("household_id", householdId).ilike(col, pattern).limit(1).maybeSingle();
+      if (data && (!existing || existing.retired)) existing = data;
+    }
+  }
   if (existing && !existing.retired) return { ok: false, error: t.meals.exists(name) };
   const gf = meal.gf_confirmed === true ? confirmedBy(who) : notConfirmed;
   // A meal deleted earlier under the same name comes back, with what was just typed.
@@ -219,9 +223,11 @@ export async function createMeal(meal: NewMeal): Promise<Result> {
   return { ok: true, id: data.id };
 }
 
-export async function importRecipe(url: string): Promise<{ ok: true; recipe: ParsedRecipe; url: string } | { ok: false; error: string }> {
+// A partial result (El País recipe without its ingredients) still opens the form, with the
+// name and photo filled in and a note asking for the ingredients to be pasted.
+export async function importRecipe(url: string): Promise<Extract<FetchResult, { ok: true }> | { ok: false; error: string }> {
   const { t } = await context();
-  const r = await fetchRecipe(url);
+  const r = await fetchRecipe(typeof url === "string" ? url.slice(0, 2000) : "");
   if (r.ok) return r;
   return { ok: false, error: r.reason === "bad-url" ? t.meals.badUrl : r.reason === "no-recipe" ? t.meals.noRecipe : t.meals.unreachable };
 }

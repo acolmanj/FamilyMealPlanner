@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useOptimistic, useState, useTransition } from "react";
+import { useEffect, useId, useOptimistic, useRef, useState, useTransition } from "react";
 import { FoodIcons } from "@/components/food-icons";
 import { GlutenBadge } from "@/components/gluten-badge";
 import { useLang } from "@/components/lang";
@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { normalise, type Status } from "@/lib/gluten/gate";
 import { SLOT_PREFS, type SlotPref } from "@/lib/planner/slot-pref";
 import { guessProtein, guessTags, type Protein, type Starch } from "@/lib/planner/tags";
+import { englishName } from "@/lib/recipes/name-en";
 import { cn } from "@/lib/utils";
 import { setFavourite } from "../favourites/actions";
 import { useResolveImages } from "../week/resolve-images";
@@ -296,6 +297,7 @@ function MealForm({
   onDone,
   guessWeekend,
   gluten,
+  pasteNote,
 }: {
   initial: MealEdit;
   // How the meal shows for gluten right now (a meal being edited; a new one has no status yet).
@@ -304,6 +306,8 @@ function MealForm({
   guessWeekend?: boolean;
   suggested?: string[] | null;
   suggestedFrom?: string;
+  // The recipe's ingredients could not be read: a note with a link to it, above the ingredients box.
+  pasteNote?: { url: string; text: string };
   onSave: (edit: MealEdit) => Promise<{ ok: boolean; error?: string }>;
   onDone: (saved: boolean, edit: MealEdit) => void;
 }) {
@@ -389,6 +393,14 @@ function MealForm({
           <span className="text-xs text-muted-foreground">{t.meals.weekendOnlyHelp}</span>
         </span>
       </label>
+      {pasteNote && (
+        <div className="flex flex-col gap-1.5 rounded-xl bg-primary/10 p-2.5">
+          <p>{pasteNote.text}</p>
+          <a href={pasteNote.url} target="_blank" rel="noopener noreferrer" className="self-start font-medium underline">
+            {t.meals.openRecipe}
+          </a>
+        </div>
+      )}
       <label className="flex flex-col gap-1">
         <span className="font-medium">
           {t.meals.ingredients} <span className="font-normal text-muted-foreground">{t.meals.ingredientsHelp}</span>
@@ -397,7 +409,12 @@ function MealForm({
           value={f.text}
           onChange={(e) => setF({ ...f, text: e.target.value })}
           rows={Math.min(14, Math.max(5, f.text.split("\n").length + 1))}
-          className="rounded-xl bg-muted px-3 py-2.5 text-[15px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          placeholder={pasteNote ? t.meals.pasteHere : undefined}
+          className={cn(
+            "rounded-xl bg-muted px-3 py-2.5 text-[15px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            // Until something is pasted, the empty box stands out.
+            pasteNote && !f.text.trim() && "ring-2 ring-primary/60",
+          )}
         />
       </label>
       {suggested && suggested.length > 0 && !f.text.trim() && (
@@ -450,21 +467,29 @@ function AddMeal({ onDone }: { onDone: (name?: string) => void }) {
   const { lang, t } = useLang();
   const [mode, setMode] = useState<"link" | "hand">("link");
   const [url, setUrl] = useState("");
-  const [found, setFound] = useState<{ url: string; image: string | null; initial: MealEdit } | null>(null);
+  const [found, setFound] = useState<{ url: string; image: string | null; initial: MealEdit; note: string | null } | null>(null);
+  // Bumped on a tab switch or cancel, so a reading that lands afterwards is ignored.
+  const readId = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const blank: MealEdit = { name_en: "", name_es: "", protein: "veg", slot_preference: "either", weekend_only: false, gf_confirmed: false, ingredients: [] };
 
   const read = () =>
     startTransition(async () => {
+      const id = ++readId.current;
       setError(null);
       const r = await importRecipe(url);
+      if (id !== readId.current) return;
       if (!r.ok) return setError(r.error);
       const name = r.recipe.name;
+      // A Spanish name (El País) goes in the Spanish box, with a best-effort English one.
+      const names = r.lang === "es" ? { name_en: name ? englishName(name) : "", name_es: name } : { name_en: lang === "en" ? name : "", name_es: lang === "es" ? name : "" };
+      const missing = r.partial === "blocked" ? t.meals.blockedNote : r.partial === "no-ingredients" ? t.meals.noIngredientsNote : null;
       setFound({
         url: r.url,
         image: r.recipe.image,
-        initial: { name_en: lang === "en" ? name : "", name_es: lang === "es" ? name : "", protein: guessProtein(name, r.recipe.ingredients), slot_preference: "either", weekend_only: guessTags(name).isRoast, gf_confirmed: false, ingredients: r.recipe.ingredients },
+        note: missing && (name ? missing : `${missing} ${t.meals.typeNameToo}`),
+        initial: { ...names, protein: guessProtein(name, r.recipe.ingredients), slot_preference: "either", weekend_only: guessTags(name).isRoast, gf_confirmed: false, ingredients: r.recipe.ingredients },
       });
     });
 
@@ -474,7 +499,7 @@ function AddMeal({ onDone }: { onDone: (name?: string) => void }) {
         {(["link", "hand"] as const).map((m) => (
           <button
             key={m}
-            onClick={() => (setMode(m), setFound(null), setError(null))}
+            onClick={() => m !== mode && (readId.current++, setMode(m), setFound(null), setError(null))}
             className={cn("rounded-lg px-3.5 py-1.5 font-medium", mode === m ? "bg-card shadow-card" : "text-muted-foreground")}
           >
             {m === "link" ? t.meals.fromLink : t.meals.byHand}
@@ -487,20 +512,24 @@ function AddMeal({ onDone }: { onDone: (name?: string) => void }) {
           <p className="text-muted-foreground">{t.meals.linkHelp}</p>
           <div className="flex gap-2">
             <Input
-              type="url"
+              type="text"
               inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               placeholder={t.meals.linkPlaceholder}
               aria-label={t.meals.link}
-              onKeyDown={(e) => e.key === "Enter" && url.trim() && read()}
+              onKeyDown={(e) => e.key === "Enter" && url.trim() && !pending && read()}
+              maxLength={2000}
             />
             <Button disabled={pending || !url.trim()} onClick={read}>
               {pending ? t.meals.fetching : t.meals.fetch}
             </Button>
           </div>
           {error && <p className="text-destructive">{error}</p>}
-          <Button size="sm" variant="ghost" className="self-start" onClick={() => onDone()}>
+          <Button size="sm" variant="ghost" className="self-start" onClick={() => (readId.current++, onDone())}>
             {t.meals.cancel}
           </Button>
         </div>
@@ -512,6 +541,7 @@ function AddMeal({ onDone }: { onDone: (name?: string) => void }) {
           <MealForm
             initial={found.initial}
             guessWeekend
+            pasteNote={found.note ? { url: found.url, text: found.note } : undefined}
             onSave={(edit) => createMeal({ ...edit, image: found.image, url: found.url })}
             onDone={(saved, edit) => onDone(saved ? edit.name_en || edit.name_es : undefined)}
           />

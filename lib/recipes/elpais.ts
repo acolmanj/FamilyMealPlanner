@@ -5,6 +5,7 @@ import { guessProtein, type Protein } from "../planner/tags";
 import { outsideVerdict } from "../gluten/outside";
 import { englishName } from "./name-en";
 import { hasRecipeSchema, parseRecipeHtml } from "./parse";
+import { checkHost, dnsLookup, type Lookup } from "./net";
 
 // New meal ideas from El País's food section: its RSS feed, then each recipe page's
 // schema.org Recipe for the ingredients. Everything goes through the gluten gate:
@@ -38,7 +39,8 @@ export type Idea = {
 
 export type IdeasResult = { ok: true; ideas: Idea[]; skippedGluten: string[] } | { ok: false; reason: "unreachable" | "bad-feed" };
 
-export type FetchText = (url: string) => Promise<string | null>;
+// `signal` is optional so saved-file readers (fixtures) need not take it.
+export type FetchText = (url: string, signal?: AbortSignal) => Promise<string | null>;
 
 // Named entities that turn up in Spanish recipe feeds. Anything else is left as written.
 const NAMED: Record<string, string> = {
@@ -138,31 +140,59 @@ function ageDays(pubDate: string | null, now: Date) {
 
 const MAX_HOPS = 3;
 
-// Redirects are followed by hand, and only to another El País address over https.
-export async function defaultFetchText(url: string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
-  try {
-    let current = url;
-    for (let hop = 0; hop <= MAX_HOPS; hop++) {
-      if (!isElPaisUrl(current)) return null;
-      const res = await fetchImpl(current, {
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: "manual",
-        headers: { "User-Agent": "Mozilla/5.0 (compatible; FamilyMealPlanner/1.0)", Accept: "application/rss+xml, text/html;q=0.9" },
-        cache: "no-store",
-      });
-      if (res.status >= 300 && res.status < 400) {
-        const next = res.headers.get("location");
-        if (!next) return null;
-        current = new URL(next, current).toString();
-        continue;
+type FetchTextDeps = { fetch?: typeof fetch; lookup?: Lookup; timeoutMs?: number };
+
+// Redirects are followed by hand, and only to another El País address over https whose
+// name points at a public address. `signal` lets the caller cut a request short.
+export function makeFetchText({ fetch: fetchImpl = fetch, lookup: resolve = dnsLookup, timeoutMs = TIMEOUT_MS }: FetchTextDeps = {}): FetchText {
+  return async (url, signal) => {
+    try {
+      const limit = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
+      let current = url;
+      for (let hop = 0; hop <= MAX_HOPS; hop++) {
+        if (!isElPaisUrl(current) || (await checkHost(new URL(current).hostname, resolve, limit)) !== "public") return null;
+        const res = await fetchImpl(current, {
+          signal: limit,
+          redirect: "manual",
+          headers: { "User-Agent": "Mozilla/5.0 (compatible; FamilyMealPlanner/1.0)", Accept: "application/rss+xml, text/html;q=0.9" },
+          cache: "no-store",
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const next = res.headers.get("location");
+          if (!next) return null;
+          current = new URL(next, current).toString();
+          continue;
+        }
+        if (!res.ok) return null;
+        return (await res.text()).slice(0, 3_000_000);
       }
-      if (!res.ok) return null;
-      return (await res.text()).slice(0, 3_000_000);
+      return null;
+    } catch {
+      return null;
     }
-    return null;
-  } catch {
-    return null;
-  }
+  };
+}
+
+export const defaultFetchText: FetchText = makeFetchText();
+
+const AT_ONCE = 2;
+// The feed and the pages together, about as long as before pages were read two at a time.
+const BUDGET_MS = 11_000;
+
+// Pages two at a time, not all at once: El País blocks most server requests, and a gentler
+// pace lets more of them through. When the time is up, pages still loading are cut short.
+async function fetchPages(links: string[], fetchText: FetchText, signal: AbortSignal): Promise<(string | null)[]> {
+  const pages: (string | null)[] = links.map(() => null);
+  let next = 0;
+  const worker = async () => {
+    while (next < links.length && !signal.aborted) {
+      const k = next++;
+      const page = await fetchText(links[k], signal).catch(() => null);
+      if (!signal.aborted) pages[k] = page;
+    }
+  };
+  await Promise.all(Array.from({ length: AT_ONCE }, worker));
+  return pages;
 }
 
 export async function fetchElPaisIdeas({
@@ -171,6 +201,7 @@ export async function fetchElPaisIdeas({
   knownNames = new Set<string>(),
   fetchText = defaultFetchText,
   max = MAX_NEW,
+  budgetMs = BUDGET_MS,
 }: {
   now?: Date;
   knownUrls?: Set<string>;
@@ -178,8 +209,10 @@ export async function fetchElPaisIdeas({
   knownNames?: Set<string>;
   fetchText?: FetchText;
   max?: number;
+  budgetMs?: number;
 } = {}): Promise<IdeasResult> {
-  const xml = await fetchText(ELPAIS_FEED);
+  const budget = AbortSignal.timeout(budgetMs);
+  const xml = await fetchText(ELPAIS_FEED, budget).catch(() => null);
   if (xml === null) return { ok: false, reason: "unreachable" };
   if (!/<rss[\s>]|<channel[\s>]/i.test(xml)) return { ok: false, reason: "bad-feed" };
 
@@ -191,7 +224,7 @@ export async function fetchElPaisIdeas({
     .sort((a, b) => Date.parse(b.pubDate!) - Date.parse(a.pubDate!));
   // Items marked as recipes first; others only if their page turns out to hold a Recipe.
   const candidates = [...fresh.filter(looksLikeRecipe), ...fresh.filter((i) => !looksLikeRecipe(i))].slice(0, MAX_PAGES);
-  const pages = await Promise.all(candidates.map((i) => fetchText(i.link).catch(() => null)));
+  const pages = await fetchPages(candidates.map((i) => i.link), fetchText, budget);
 
   const ideas: Idea[] = [];
   const skippedGluten: string[] = [];

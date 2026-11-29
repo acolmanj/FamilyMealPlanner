@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { normalise } from "../lib/gluten/gate";
 import { needsGfStock, outsideNoPlan, outsideVerdict } from "../lib/gluten/outside";
-import { ELPAIS_FEED, cleanName, decode, defaultFetchText, fetchElPaisIdeas, fixtureFetchText, isElPaisUrl, isMeal, parseRss, slotFromText } from "../lib/recipes/elpais";
+import { ELPAIS_FEED, cleanName, decode, fetchElPaisIdeas, fixtureFetchText, isElPaisUrl, isMeal, makeFetchText, parseRss, slotFromText } from "../lib/recipes/elpais";
 import { englishName } from "../lib/recipes/name-en";
 
 const dir = join(__dirname, "fixtures/elpais");
@@ -85,6 +85,46 @@ describe("El País feed", () => {
     expect(throwing.ok).toBe(true);
   });
 
+  it("reads recipe pages two at a time, not all at once", async () => {
+    let open = 0;
+    let most = 0;
+    const r = await fetchElPaisIdeas({
+      now: NOW,
+      knownNames: new Set([normalise("Lentejas estofadas").trim()]),
+      fetchText: async (u) => {
+        if (u === ELPAIS_FEED) return read("feed.xml");
+        open++;
+        most = Math.max(most, open);
+        await new Promise((done) => setTimeout(done, 5));
+        open--;
+        return fixtures(u);
+      },
+    });
+    expect(most).toBe(2);
+    expect(r.ok && r.ideas.map((i) => i.name)).toEqual(["Garbanzos con espinacas y huevo", "Crema de calabaza asada", "Pollo al ajillo con patatas"]);
+  });
+
+  it("stops reading pages when the time is up, cutting short the ones still loading", async () => {
+    const started: string[] = [];
+    let cut = 0;
+    const t0 = Date.now();
+    const r = await fetchElPaisIdeas({
+      now: NOW,
+      budgetMs: 150,
+      fetchText: (u, signal) => {
+        if (u === ELPAIS_FEED) return Promise.resolve(read("feed.xml"));
+        started.push(u);
+        // A page that never answers until it is cancelled.
+        return new Promise((done) => signal?.addEventListener("abort", () => (cut++, done(null))));
+      },
+    });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(started.length).toBe(2);
+    expect(cut).toBe(2);
+    // Feed-only ideas, as when every page is blocked.
+    expect(r.ok && r.ideas.every((i) => i.ingredients.length === 0)).toBe(true);
+  });
+
   it("only follows links to El País over https", async () => {
     expect(isElPaisUrl("https://elpais.com/gastronomia/recetas/x.html")).toBe(true);
     expect(isElPaisUrl("https://cat.elpais.com/x")).toBe(true);
@@ -144,16 +184,24 @@ describe("El País feed", () => {
       "https://elpais.com/b": { status: 302, location: "https://cat.elpais.com/c" },
       "https://cat.elpais.com/c": { status: 200, body: "<rss></rss>" },
     });
-    expect(await defaultFetchText("https://elpais.com/a", ok)).toBe("<rss></rss>");
+    const pub = async (_host: string) => [{ address: "93.184.216.34" }];
+    const via = (f: typeof fetch, lookup = pub) => makeFetchText({ fetch: f, lookup });
+    expect(await via(ok)("https://elpais.com/a")).toBe("<rss></rss>");
     calls.length = 0;
     const away = fake({ "https://elpais.com/a": { status: 302, location: "http://169.254.169.254/latest" } });
-    expect(await defaultFetchText("https://elpais.com/a", away)).toBeNull();
+    expect(await via(away)("https://elpais.com/a")).toBeNull();
     expect(calls).toEqual(["https://elpais.com/a"]);
     const loop = fake({ "https://elpais.com/a": { status: 302, location: "https://elpais.com/a" } });
     calls.length = 0;
-    expect(await defaultFetchText("https://elpais.com/a", loop)).toBeNull();
+    expect(await via(loop)("https://elpais.com/a")).toBeNull();
     expect(calls.length).toBe(4);
-    expect(await defaultFetchText("https://example.com/", ok)).toBeNull();
+    expect(await via(ok)("https://example.com/")).toBeNull();
+    // An El País name that points at a private address is never fetched, on any hop.
+    calls.length = 0;
+    expect(await via(ok, async () => [{ address: "127.0.0.1" }])("https://elpais.com/a")).toBeNull();
+    const cat = async (h: string) => [{ address: h === "cat.elpais.com" ? "10.0.0.1" : "93.184.216.34" }];
+    expect(await via(ok, cat)("https://elpais.com/a")).toBeNull();
+    expect(calls).toEqual(["https://elpais.com/a", "https://elpais.com/b"]);
   });
 
   it("gives a best-effort English name, or keeps the Spanish one", () => {
