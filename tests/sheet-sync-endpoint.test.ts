@@ -124,39 +124,18 @@ function fakeDb(tables: Record<string, Row[]>, failSlot?: (r: Row) => boolean) {
 }
 
 // The "Menu" tab as the Sheets API gives it: text only, blank cells at the end of a row left out.
-const days = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+// Column A holds the week's Monday on the Lunch row, B says Lunch or Dinner, C..I are Mon..Sun.
+const days = ["", "", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const week = (date: string, lunch: string[] = [], dinner: string[] = []) => [days, [date, "Lunch", ...lunch], ["", "Dinner", ...dinner], []];
 const SHEET: string[][] = [
-  ["Weekly menu"],
-  ["Write each meal in its box. Each week runs Monday to Sunday."],
-  [],
-  ["Week of Monday 26 October 2026"], // history: outside the weeks that sync
+  ["", "Menú Semanal"],
+  ...week("26/10/2026", ["Old week"]), // history: outside the weeks that sync
+  ...week("02/11/2026"),
+  ...week("09/11/2026"),
+  ...week("16/11/2026", ["Lentils", "", "", "Fish Pie"], ["Salchichas"]),
+  ...week("23/11/2026", ["Pasta boloñesa", "Curry con lentejas"], ["Sobras", "", "Bainas con patatas"]),
   days,
-  ["Lunch", "Old week"],
-  ["Dinner"],
-  [],
-  ["Week of Monday 2 November 2026"],
-  days,
-  ["Lunch"],
-  ["Dinner"],
-  [],
-  ["Week of Monday 9 November 2026"],
-  days,
-  ["Lunch"],
-  ["Dinner"],
-  [],
-  ["Week of Monday 16 November 2026"],
-  days,
-  ["Lunch", "Lentils", "", "", "Fish Pie"],
-  ["Dinner", "Salchichas"],
-  [],
-  ["Week of Monday 23 November 2026"],
-  days,
-  ["Lunch", "Pasta boloñesa", "Curry con lentejas"],
-  ["Dinner", "Sobras", "", "Bainas con patatas"],
-  [],
-  ["Week of Monday 1 December 2026"], // a Tuesday: skipped and listed as a problem
-  days,
-  ["Lunch", "Pizza"],
+  ["01/12/2026", "Lunch", "Pizza"], // a Tuesday: skipped and listed as a problem
 ];
 
 const settings: SyncSettings = { secret: "s", account: parseServiceAccount(KEY_JSON)!, fileId: "file1" };
@@ -166,7 +145,7 @@ function fakeDrive(modifiedTime = "2026-11-26T10:00:00.000Z", values: string[][]
   const f = (async (url: string) => {
     calls.push(String(url));
     if (String(url).includes("oauth2")) return Response.json({ access_token: "tok" });
-    if (String(url).startsWith("https://sheets.googleapis.com/")) return Response.json({ range: "Menu!A1:H31", majorDimension: "ROWS", values });
+    if (String(url).startsWith("https://sheets.googleapis.com/")) return Response.json({ range: "Menu!A1:I23", majorDimension: "ROWS", values });
     return Response.json({ name: "Weekly Menu", modifiedTime });
   }) as typeof fetch;
   return { f, calls };
@@ -199,9 +178,9 @@ describe("a sync run", () => {
     expect(r.ok).toBe(true);
     expect(r.weeks).toEqual(["2026-11-02", "2026-11-09", "2026-11-16", "2026-11-23"]);
     // Only the Menu tab is asked for, so the Ideas tab is never read.
-    expect(drive.calls).toContain("https://sheets.googleapis.com/v4/spreadsheets/file1/values/Menu!A1%3AH?valueRenderOption=FORMATTED_VALUE");
+    expect(drive.calls).toContain("https://sheets.googleapis.com/v4/spreadsheets/file1/values/Menu!A1%3AI?valueRenderOption=FORMATTED_VALUE");
     expect(drive.calls).toContain("https://www.googleapis.com/drive/v3/files/file1?fields=modifiedTime,name&supportsAllDrives=true");
-    expect(r.problems).toEqual(["Week header 'Week of Monday 1 December 2026' (row 29) is not a Monday, so that week was skipped"]);
+    expect(r.problems).toEqual(["The date '01/12/2026' in cell A23 is not a Monday, so that week was skipped"]);
     expect(r.message).toMatch(/1 problem/);
     expect(r.checked).toBe(56);
     const slots = db.tables.plan_slots;
@@ -254,7 +233,7 @@ describe("a sync run", () => {
 
   it("stops and writes nothing to the plan when the sheet has no weeks", async () => {
     const db = fakeDb({ meals: library() });
-    const r = await runSync(opts(db, fakeDrive(undefined, [["Weekly menu"], ["Lunch", "Pizza"]])));
+    const r = await runSync(opts(db, fakeDrive(undefined, [["", "Weekly menu"], ["", "Lunch", "Pizza"]])));
     expect(r.ok).toBe(false);
     expect(r.error).toMatch(/Could not find any week/);
     expect(db.upserts.map((u) => u.table)).toEqual(["sheet_sync_state"]);
@@ -280,7 +259,7 @@ describe("a sync run", () => {
 
   it("does not mention problems in old weeks outside the window", async () => {
     const db = fakeDb({ meals: library() });
-    const old = [["Week of Monday 6 October 2026"], ["Week of Monday 6 October 2026"], ["Week of Tuesday 13 October 2026"], ...SHEET.slice(18, 27)];
+    const old = [["06/10/2026", "Lunch"], ["06/10/2026", "Lunch"], ["13/10/2026", "Lunch"], ...SHEET.slice(13, 21)];
     const r = await runSync(opts(db, fakeDrive(undefined, old)));
     expect(r.ok).toBe(true);
     expect(r.problems).toEqual([]);
